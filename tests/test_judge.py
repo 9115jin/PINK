@@ -148,6 +148,33 @@ def test_truncated_response_gets_actionable_error():
     assert not row["success"] and "finish_reason=length" in row["error"] and "max-model-len" in row["error"]
 
 
+class _HTTPError(Exception):
+    """Stands in for openai.APIStatusError (``status_code``, ``code`` and the server's message)."""
+
+    def __init__(self, message, status_code=400, code=None):
+        super().__init__(message)
+        self.status_code, self.code = status_code, code
+
+
+def test_too_long_request_is_not_retried():
+    vllm = _HTTPError("Error code: 400 - This model's maximum context length is 16384 tokens. However, you "
+                      "requested 21000 tokens (21000 in the messages, 0 in the completion).")
+    client = FakeClient([vllm, json.dumps(GOOD)])
+    row = grade(client, JudgeConfig(model="m", base_url="http://x/v1", max_attempts=5), "P", "loop " * 9000)
+    assert not row["success"] and row["error"].startswith("too_long:") and "maximum context length" in row["error"]
+    assert row["attempts"] == 1 and len(client.calls) == 1
+
+    openai_style = _HTTPError("Error code: 400 - {'error': {'message': '...'}}", code="context_length_exceeded")
+    row = grade(FakeClient([openai_style]), JudgeConfig(model="m", max_attempts=5), "P", "S")
+    assert row["error"].startswith("too_long:") and row["attempts"] == 1
+
+
+def test_other_http_errors_are_still_retried():
+    client = FakeClient([_HTTPError("Error code: 503 - maximum context length", status_code=503), json.dumps(GOOD)])
+    row = grade(client, JudgeConfig(model="m", base_url="http://x/v1", max_attempts=2), "P", "S")
+    assert row["success"] and row["attempts"] == 2
+
+
 def test_presets_use_their_paper_instructions():
     from pink.rubric import GPT5_PAPER_INSTRUCTIONS, GRADING_INSTRUCTIONS
 

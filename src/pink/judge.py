@@ -241,6 +241,25 @@ def _encodable(text: str) -> str:
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
+#: Error messages of servers whose context window cannot hold the request (vLLM, OpenAI, SGLang, llama.cpp, TGI).
+_CONTEXT_ERRORS = ("maximum context length", "context_length_exceeded", "context length exceeded",
+                   "exceeds the context", "prompt is too long", "input is too long")
+
+#: Prefix of the ``error`` field for requests that do not fit the judge's context window.
+TOO_LONG = "too_long"
+
+
+def _context_exceeded(exc: Exception) -> bool:
+    """True for an HTTP 400/413 that says the request is longer than the judge's context window.
+
+    Such requests fail the same way every time, so they are not retried.
+    """
+    if getattr(exc, "status_code", 400) not in (400, 413):
+        return False
+    text = f"{getattr(exc, 'code', '') or ''} {exc}".lower()
+    return any(p in text for p in _CONTEXT_ERRORS)
+
+
 def grade(client, cfg: JudgeConfig, problem: str, solution: str, sample_id: str = "",
           instructions: Optional[str] = None) -> Dict[str, Any]:
     """Grade one solution. Returns a grade-file row (see :data:`SCORE_COLUMNS`)."""
@@ -262,6 +281,12 @@ def grade(client, cfg: JudgeConfig, problem: str, solution: str, sample_id: str 
             scores, justifs = extract_scores(parse_judge_response(content))
         except Exception as e:  # noqa: BLE001 - keep the run going, record the failure
             error = f"{type(e).__name__}: {e}"
+            if _context_exceeded(e):
+                # Usually a repetition loop many times longer than the page. Retrying cannot help.
+                row.update({"error": f"{TOO_LONG}: the request does not fit the judge's context window, so it was "
+                                     f"not retried. A larger --max-model-len (vLLM) would let the judge grade it. "
+                                     + error, "attempts": attempt + 1})
+                return row
             if finish == "length":
                 error = ("response truncated at the token limit (finish_reason=length): give the judge more room, "
                          "e.g. a larger --max-model-len for vLLM or a larger --max-tokens. " + error)
